@@ -1,18 +1,69 @@
 # Execution stays disabled until the operator records Blacksmith qualification.
-# See https://github.com/spitzli/cloud/blob/main/tools/plugin-ci/BLACKSMITH.md; runner labels alone do not select a region.
+# See https://github.com/spitzli/cloud/blob/main/sdk/ORG-RELEASE.md; runner labels alone do not select a region.
 # Specialized/native processes without a reviewed extension authoring manifest.
 # This publishes OCI metadata only. It never claims Tabularium extension admission.
 name: Native OCI plugin
 on:
-  push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Publish after checking the version and running tests
+        default: false
+      version:
+        type: string
+        description: Exact approved version without v (required for publication)
+        required: false
 permissions:
   contents: read
 concurrency:
   group: native-oci-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.semantic.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Analyze Conventional Commits and generate the changelog
+        id: semantic
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          tool=$(mktemp -d)
+          cp .github/release.mjs "$tool/"
+          npm install --prefix "$tool" --ignore-scripts --legacy-peer-deps --no-audit --no-fund \
+            @semantic-release/commit-analyzer@13.0.1 @semantic-release/release-notes-generator@14.1.0 \
+            conventional-changelog-conventionalcommits@9.3.0 semver@7.7.4
+          node "$tool/release.mjs"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: inputs.publish
+        with:
+          name: plugin-changelog
+          path: |
+            ${{ runner.temp }}/CHANGELOG.md
+            ${{ runner.temp }}/tabularium.json
+          if-no-files-found: error
+
+      - name: Require qualified native runners for publication
+        if: inputs.publish && !(vars.SPITZLI_BLACKSMITH_READY == 'true' && vars.SPITZLI_BLACKSMITH_REGION != '' && vars.SPITZLI_BLACKSMITH_BUILDER_READY == 'true')
+        run: |
+          echo 'Native publication requires an approved Blacksmith runner, builder and region.' >&2
+          exit 1
+
   check:
     if: vars.SPITZLI_BLACKSMITH_READY == 'true' && vars.SPITZLI_BLACKSMITH_REGION != '' && vars.SPITZLI_BLACKSMITH_BUILDER_READY == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -59,8 +110,8 @@ jobs:
           export IMAGE_REPOSITORY="ghcr.io/${GITHUB_REPOSITORY,,}"
           python3 scripts/plugin-release/build_oci.py --check </dev/null
   release:
-    needs: check
-    if: vars.SPITZLI_BLACKSMITH_READY == 'true' && vars.SPITZLI_BLACKSMITH_REGION != '' && vars.SPITZLI_BLACKSMITH_BUILDER_READY == 'true' && (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push')
+    needs: [check, plan]
+    if: vars.SPITZLI_BLACKSMITH_READY == 'true' && vars.SPITZLI_BLACKSMITH_REGION != '' && vars.SPITZLI_BLACKSMITH_BUILDER_READY == 'true' && (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish && needs.plan.outputs.tag != '')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     environment: plugin-release
@@ -68,9 +119,18 @@ jobs:
       contents: write
       packages: write
     env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
       SPITZLI_OCI_BACKEND: blacksmith-buildx
       SPITZLI_BLACKSMITH_REGION: ${{ vars.SPITZLI_BLACKSMITH_REGION }}
     steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: plugin-changelog
+          path: ${{ runner.temp }}
+      - name: Require current main before publishing the image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
       - name: Require reviewed Blacksmith execution
         shell: bash
         env:
@@ -106,7 +166,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -c 'import json,os; m=json.load(open("standalone.json")); assert os.environ["GITHUB_REF_NAME"] == "v"+m["release"]["version"], "Tag/version mismatch"'
+          python3 -c 'import json,os; m=json.load(open("standalone.json")); assert os.environ["RELEASE_TAG"] == "v"+m["release"]["version"], "Tag/version mismatch"'
           printf 'IMAGE_REPOSITORY=ghcr.io/%s\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - name: Build and push through the qualified qualified Blacksmith builder
         id: image
@@ -122,17 +182,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/native-release.py finalize --image "$IMAGE_REPOSITORY@$IMAGE_DIGEST" --tag "$GITHUB_REF_NAME" --source-sha "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"
+          python3 scripts/native-release.py finalize --image "$IMAGE_REPOSITORY@$IMAGE_DIGEST" --tag "$RELEASE_TAG" --source-sha "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY"
       - name: Publish immutable native OCI metadata only
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo 'Release already exists; refusing to overwrite assets.' >&2
             exit 1
           fi
           prerelease=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then prerelease=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" release/native-release.json --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${prerelease[@]}"
+          if [[ "$RELEASE_TAG" == *-* ]]; then prerelease=(--prerelease); fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" --silent
+          gh release create "$RELEASE_TAG" release/native-release.json --verify-tag --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/CHANGELOG.md" "$RUNNER_TEMP/CHANGELOG.md" "${prerelease[@]}"
