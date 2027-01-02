@@ -14,7 +14,7 @@
     "protocol": "webdock.mail.v1",
     "registryAdmission": "not-performed-specialized-protocol",
     "runtimeBinding": "Core-admitted descriptor SHA-256 and private configuration release version",
-    "version": "0.1.0"
+    "version": "0.1.1"
   },
   "sdkDependencies": [
     "spitzli-mail-message",
