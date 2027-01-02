@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build with qualified manual rootless BuildKit or the managed Blacksmith builder."""
+"""Build with qualified manual rootless BuildKit or an isolated GitHub-hosted builder."""
 from __future__ import annotations
 import base64
 import hashlib
@@ -105,42 +105,15 @@ def selected_dockerfile(context, value='Dockerfile'):
     return relative.as_posix()
 
 
-def require_blacksmith_region(config):
-    region = config.get('BLACKSMITH_REGION', '')
-    require(config.get('GITHUB_ACTIONS') == 'true' and region in {'us-east', 'us-west', 'eu-central', 'eu-west'}
-            and region == config.get('SPITZLI_BLACKSMITH_REGION'), 'Actual Blacksmith job and matching recorded region required')
-
-
-def require_fresh_blacksmith_builder(config):
-    require_blacksmith_region(config)
-    result = subprocess.run(['pgrep', '-x', 'buildkitd'], capture_output=True, text=True, timeout=10)
-    require(result.returncode == 1, 'Unexpected pre-existing BuildKit daemon; refusing the provider local-builder path')
-
-
-def validate_blacksmith_builder(raw):
-    require(isinstance(raw, str) and len(raw) <= 128 * 1024, 'Bounded Buildx inspection required')
-    names = re.findall(r'^Name:\s+(\S+)\s*$', raw, re.MULTILINE)
-    require(len(names) == 2 and re.fullmatch(r'blacksmith-[a-z0-9]+', names[0]), 'One selected Blacksmith builder node required')
-    for field, expected in [('Driver', 'remote'), ('Endpoint', 'tcp://127.0.0.1:1234'), ('Status', 'running')]:
-        require(re.findall('^' + field + r':\s+(\S+)\s*$', raw, re.MULTILINE) == [expected], 'Expected running Blacksmith remote loopback builder')
-    require(not re.search(r'^Error:', raw, re.MULTILINE) and 'no-process-sandbox' not in raw and 'unconfined' not in raw,
-            'Failed or sandbox-bypassing builder forbidden')
-    return names[0]
-
-
-def qualified_blacksmith_builder(config):
-    require_blacksmith_region(config)
+def github_builder(config):
+    require(config.get('GITHUB_ACTIONS') == 'true' and config.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+            and config.get('RUNNER_OS') == 'Linux' and config.get('RUNNER_ARCH') == 'X64'
+            and os.getuid() != 0, 'GitHub-hosted Linux x64 job required')
+    require(not any(config.get(name) for name in ('DOCKER_HOST', 'DOCKER_CONTEXT', 'BUILDKIT_HOST', 'BUILDX_CONFIG')),
+            'Docker endpoint and builder overrides forbidden')
     docker = shutil.which('docker')
-    require(docker, 'Blacksmith Docker CLI and Buildx required')
-    original = Path(config.get('DOCKER_CONFIG', str(Path(config['HOME']) / '.docker')))
-    require(original.is_absolute() and original.resolve() == original and original.is_dir(), 'Canonical provider Docker configuration required')
-    require(not config.get('BUILDX_CONFIG') or config['BUILDX_CONFIG'] == str(original / 'buildx'), 'Unexpected Buildx configuration override')
-    environment = {name: config[name] for name in ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'XDG_RUNTIME_DIR'] if name in config}
-    environment.update(DOCKER_CONFIG=str(original), BUILDX_CONFIG=str(original / 'buildx'))
-    version = subprocess.run([docker, 'buildx', 'version'], env=environment, check=True, capture_output=True, text=True, timeout=10)
-    require(re.search(r'\bv0\.23\.0(?:\s|$)', version.stdout), 'Reviewed Buildx v0.23.0 required')
-    inspection = subprocess.run([docker, 'buildx', 'inspect'], env=environment, check=True, capture_output=True, text=True, timeout=30)
-    return docker, validate_blacksmith_builder(inspection.stdout), str(original)
+    require(docker and Path(docker).resolve().is_relative_to('/usr'), 'System Docker CLI required')
+    return docker
 
 
 def build_image(context, temporary_root, config, token, check=False, bootstrap=False):
@@ -161,10 +134,9 @@ def build_image(context, temporary_root, config, token, check=False, bootstrap=F
     require(re.fullmatch(r'[A-Za-z0-9_-]+(?:\[bot\])?', actor), 'GitHub actor required')
     require(isinstance(token, str) and (token == '' if check or bootstrap else re.fullmatch(r'[A-Za-z0-9_.-]{10,2048}', token)), 'Publishing token required only for the production image push')
     backend = config.get('SPITZLI_OCI_BACKEND', 'rootless-buildctl')
-    require(backend in {'rootless-buildctl', 'blacksmith-buildx'}, 'Explicit supported OCI backend required')
-    if backend == 'blacksmith-buildx':
-        docker, builder, provider_config = qualified_blacksmith_builder(config)
-        require(not Path(provider_config).is_relative_to(context), 'Provider builder state must stay outside the source context')
+    require(backend in {'rootless-buildctl', 'github-buildx'}, 'Explicit supported OCI backend required')
+    if backend == 'github-buildx':
+        docker = github_builder(config)
     else:
         address = config.get('SPITZLI_BUILDKIT_ADDR', '')
         validate_socket(address)
@@ -177,8 +149,6 @@ def build_image(context, temporary_root, config, token, check=False, bootstrap=F
         auth = base64.b64encode((actor + ':' + token).encode()).decode() if token else None
         with open(docker_config / 'config.json', 'x', opener=lambda name, flags: os.open(name, flags, 0o600)) as output:
             authentication = {'auths': {'ghcr.io': {'auth': auth}} if auth else {}}
-            if backend == 'blacksmith-buildx':
-                authentication['cliPluginsExtraDirs'] = [str(Path(provider_config) / 'cli-plugins')]
             json.dump(authentication, output)
         metadata = private / 'metadata.json'
         environment = {name: config[name] for name in ['PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'XDG_RUNTIME_DIR'] if name in config}
@@ -186,9 +156,11 @@ def build_image(context, temporary_root, config, token, check=False, bootstrap=F
         source_label = 'org.opencontainers.image.source=https://github.com/' + source_repository
         revision_label = 'org.opencontainers.image.revision=' + revision
         image_output = 'type=image,name=' + repository + ':' + revision + ',push=true'
-        if backend == 'blacksmith-buildx':
-            # Keep provider selection/plugin discovery while isolating per-push registry authentication.
-            environment['BUILDX_CONFIG'] = str(Path(provider_config) / 'buildx')
+        if backend == 'github-buildx':
+            # Fresh builder in this job only. No remote endpoint or shared cache.
+            builder = private.name
+            subprocess.run([docker, 'buildx', 'create', '--name', builder, '--driver', 'docker-container',
+                            '--bootstrap', 'unix:///var/run/docker.sock'], env=environment, check=True, timeout=120)
             arguments = [docker, 'buildx', 'build', '--builder', builder, '--progress=plain', '--file', str(context / dockerfile),
                          '--platform', 'linux/amd64', '--label', source_label, '--label', revision_label]
             if bootstrap:
@@ -227,17 +199,12 @@ def build_image(context, temporary_root, config, token, check=False, bootstrap=F
             require(not (Path(config['HOME']) / 'ci-failures').resolve().is_relative_to(context), 'Persistent diagnostics must remain outside the source context')
             retained = retain_failure_log(private / 'build.log', config['HOME'], [token, auth, actor + ':' + token if token else ''])
             raise BuildFailed(retained) from None
+        finally:
+            if backend == 'github-buildx':
+                subprocess.run([docker, 'buildx', 'rm', builder], env=environment, check=True, timeout=60)
 
 
 def main():
-    if sys.argv[1:] == ['--before-blacksmith-setup']:
-        require_fresh_blacksmith_builder(os.environ)
-        print('Fresh Blacksmith builder setup required; no existing daemon detected')
-        return
-    if sys.argv[1:] == ['--assert-blacksmith-builder']:
-        _, builder, _ = qualified_blacksmith_builder(os.environ)
-        print(json.dumps({'builder': builder, 'driver': 'remote', 'endpoint': 'tcp://127.0.0.1:1234', 'region': os.environ['BLACKSMITH_REGION']}))
-        return
     require(sys.argv[1:] in [[], ['--check'], ['--bootstrap']], 'Select production image, --check or --bootstrap')
     check = sys.argv[1:] == ['--check']
     bootstrap = sys.argv[1:] == ['--bootstrap']

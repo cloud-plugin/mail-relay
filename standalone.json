@@ -6,7 +6,7 @@
   "coreIntegrationDependencies": [],
   "coreIntegrationTests": [],
   "entrypoint": "spitzli-mail-relay",
-  "lockfileRequiresRegeneration": true,
+  "lockfileRequiresRegeneration": false,
   "name": "mail-relay",
   "package": "spitzli-mail-relay",
   "release": {
@@ -23,6 +23,6 @@
     "spitzli-plugin-runtime"
   ],
   "sdkGit": "https://github.com/spitzli/cloud-plugin-sdk",
-  "sdkRevision": "8019f3df67dba3fed3083f22635e4725028c1b5e",
+  "sdkRevision": "2561c77c35072e9108eb5cf5edc66ec63598d4bd",
   "source": "plugins/mail-relay"
 }

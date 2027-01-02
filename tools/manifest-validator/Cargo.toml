@@ -13,7 +13,7 @@
 
 ["dependencies"."spitzli-plugin-protocol"]
 "git" = "https://github.com/spitzli/cloud-plugin-sdk"
-"rev" = "8019f3df67dba3fed3083f22635e4725028c1b5e"
+"rev" = "2561c77c35072e9108eb5cf5edc66ec63598d4bd"
 "package" = "spitzli-plugin-protocol"
 
 ["profile"]
