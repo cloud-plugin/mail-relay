@@ -32,11 +32,7 @@ Actual public catalog v0.1.0, captured before this presentation release. Catalog
 
 ## Catalog source
 
-`.tabularium` is the complete catalog-refresh source. It retains the immutable
-runtime image and full protocol/access contract of the currently released
-`0.1.0` and adds the prepared presentation assets. Refresh it only from a
-reviewed immutable source commit. This does not replace signed release assets
-or activate the runtime.
+`.tabularium` tracks [v0.1.1](https://github.com/cloud-plugin/mail-relay/releases/tag/v0.1.1). It records the version, source commit and immutable image from `native-release.json`. This catalog-only entry still needs the specialized Core binding and signed descriptor before activation.
 
 ## Technical reference
 
