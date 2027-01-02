@@ -161,7 +161,7 @@ async fn actual_provider_process_uses_confidential_live_callback_and_one_externa
         upstream.configuration("private-fixture-key", "private-fixture-secret");
     let runtime_path = dir.path().join("relay.sock");
     let config = dir.path().join("provider.json");
-    std::fs::write(&config,serde_json::to_vec(&json!({"pluginID":"relay-fixture","version":"0.1.0","generation":1,"descriptorSha256":"a".repeat(64),"issuerPublicKeyHex":hex::encode(key.verifying_key().as_bytes()),"worker":{"kind":"unix","uid":dir.path().metadata().unwrap().uid()},"corePeer":{"kind":"unix","uid":dir.path().metadata().unwrap().uid()},"listen":{"kind":"unix","path":runtime_path},"core":{"kind":"unix","path":core_path},"testOrigin":origin})).unwrap()).unwrap();
+    std::fs::write(&config,serde_json::to_vec(&json!({"pluginID":"relay-fixture","version":env!("CARGO_PKG_VERSION"),"generation":1,"descriptorSha256":"a".repeat(64),"issuerPublicKeyHex":hex::encode(key.verifying_key().as_bytes()),"worker":{"kind":"unix","uid":dir.path().metadata().unwrap().uid()},"corePeer":{"kind":"unix","uid":dir.path().metadata().unwrap().uid()},"listen":{"kind":"unix","path":runtime_path},"core":{"kind":"unix","path":core_path},"testOrigin":origin})).unwrap()).unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_spitzli-mail-relay"))
         .arg(&config)
@@ -192,7 +192,7 @@ async fn actual_provider_process_uses_confidential_live_callback_and_one_externa
         .unwrap()
         .into_inner();
     assert_eq!(descriptor.plugin_id, "relay-fixture");
-    assert_eq!(descriptor.version, "0.1.0");
+    assert_eq!(descriptor.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(descriptor.protocol, "webdock.mail.v1");
     assert_eq!(descriptor.descriptor_sha256, "a".repeat(64));
     let packet = frames(&key);
